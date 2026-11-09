@@ -1,0 +1,17 @@
+[project]
+name = "flow-map-matching"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Aramis Tanelus", email = "aramis.tanelus@nyu.edu" }
+]
+requires-python = ">=3.13"
+dependencies = []
+
+[project.scripts]
+flow-map-matching = "flow_map_matching:main"
+
+[build-system]
+requires = ["uv_build>=0.13.1,<0.14.0"]
+build-backend = "uv_build"
