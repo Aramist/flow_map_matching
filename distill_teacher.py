@@ -4,12 +4,13 @@ Uses Lagrangian Map Distillation (arXiv:2505.18825, Appendix B.1). The teacher
 repository and its codec assets must already be installed/prepared. Imports of
 teacher code are lazy, so tests and --help do not require that dependency tree.
 """
+
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Iterator
 import importlib
 import sys
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import lightning as L
@@ -21,8 +22,15 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset, DistributedSampler
 
 from dataloading import CommonVoiceDataModule
-from learn_audio import MODEL_SIZES, TrainingLossPlot, TwoStepModel, TwoStepUNet2D, parse_devices, sample_s_t
 from infer_audio import sample_flow
+from learn_audio import (
+    MODEL_SIZES,
+    TrainingLossPlot,
+    TwoStepModel,
+    TwoStepUNet2D,
+    parse_devices,
+    sample_s_t,
+)
 
 
 def teacher_imports(repo: str | Path) -> None:
@@ -56,7 +64,9 @@ class FrozenTeacher(nn.Module):
         super().train(False)
         return self
 
-    def velocity(self, state: torch.Tensor, condition: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+    def velocity(
+        self, state: torch.Tensor, condition: torch.Tensor, t: torch.Tensor
+    ) -> torch.Tensor:
         # state/output: real [B,2,F,T]; condition: complex [B,1,F,T]; t: [B].
         # Do not apply no_grad here: optional full LMD gradients need D_x b_T.
         spectrum = unpack_complex(state)
@@ -78,22 +88,31 @@ class FrozenTeacher(nn.Module):
         if not self.postfilter.polar_state:
             return state
         phase = state[:, 1:]
-        return torch.cat((state[:, :1].clamp_min(0), torch.atan2(phase.sin(), phase.cos())), dim=1)
+        return torch.cat(
+            (state[:, :1].clamp_min(0), torch.atan2(phase.sin(), phase.cos())), dim=1
+        )
 
     @torch.no_grad()
     def initial_state(self, condition: torch.Tensor, seeds: list[int]) -> torch.Tensor:
         # Return native coordinates [B,2,F,T] using the checkpoint's exact prior.
         if self.postfilter.jamendo:
             return self.postfilter.matched_start(condition, seeds)[0]
-        return torch.cat([
-            self.postfilter.start(condition[i:i+1], seed)[0]
-            for i, seed in enumerate(seeds)
-        ], dim=0)
+        return torch.cat(
+            [
+                self.postfilter.start(condition[i : i + 1], seed)[0]
+                for i, seed in enumerate(seeds)
+            ],
+            dim=0,
+        )
 
     @torch.no_grad()
     def states_at(
-        self, condition: torch.Tensor, s: torch.Tensor, seeds: list[int],
-        steps: int, solver: str = "midpoint",
+        self,
+        condition: torch.Tensor,
+        s: torch.Tensor,
+        seeds: list[int],
+        steps: int,
+        solver: str = "midpoint",
     ) -> torch.Tensor:
         """Integrate the teacher from its conditional prior to each example's s.
 
@@ -101,12 +120,18 @@ class FrozenTeacher(nn.Module):
         wrapping; convert to Cartesian only after the rollout. With midpoint,
         steps counts integration steps, each costing two teacher evaluations.
         """
-        return self.integrate(self.initial_state(condition, seeds), condition, s, steps, solver)
+        return self.integrate(
+            self.initial_state(condition, seeds), condition, s, steps, solver
+        )
 
     @torch.no_grad()
     def integrate(
-        self, state: torch.Tensor, condition: torch.Tensor, s: torch.Tensor,
-        steps: int, solver: str = "midpoint",
+        self,
+        state: torch.Tensor,
+        condition: torch.Tensor,
+        s: torch.Tensor,
+        steps: int,
+        solver: str = "midpoint",
     ) -> torch.Tensor:
         """Advance supplied native states [B,2,F,T] from time zero to s [B]."""
         embedded = self.postfilter.embedding(self.postfilter.coordinates(condition))
@@ -119,7 +144,9 @@ class FrozenTeacher(nn.Module):
                 # The reference clamps midpoint amplitudes but only wraps phase
                 # after the completed step. Its phase embedding is periodic.
                 if self.postfilter.polar_state:
-                    middle = torch.cat((middle[:, :1].clamp_min(0), middle[:, 1:]), dim=1)
+                    middle = torch.cat(
+                        (middle[:, :1].clamp_min(0), middle[:, 1:]), dim=1
+                    )
                 velocity = self.postfilter.velocity(middle, embedded, t + 0.5 * dt)
             state = self.project(state + dt[:, None, None, None] * velocity)
         return self.cartesian(state)
@@ -140,12 +167,17 @@ class FrozenTeacher(nn.Module):
     @torch.no_grad()
     def decode(self, state: torch.Tensor, info: tuple) -> torch.Tensor:
         scale, frames, length = info
-        return self.postfilter.codec.features.invert(
-            unpack_complex(state)[..., :frames], orig_length=length
-        ) * scale  # [B,1,L], restored waveform amplitude.
+        return (
+            self.postfilter.codec.features.invert(
+                unpack_complex(state)[..., :frames], orig_length=length
+            )
+            * scale
+        )  # [B,1,L], restored waveform amplitude.
 
 
-def load_teacher(repo: str, checkpoint_path: str, model_dir: str | None = None) -> FrozenTeacher:
+def load_teacher(
+    repo: str, checkpoint_path: str, model_dir: str | None = None
+) -> FrozenTeacher:
     teacher_imports(repo)
     Postfilter = importlib.import_module("flow_bitrate.postfilter").Postfilter
     overrides = {}
@@ -157,7 +189,8 @@ def load_teacher(repo: str, checkpoint_path: str, model_dir: str | None = None) 
         config["checkpoints"] = str(Path(model_dir).resolve())
         overrides["config"] = config
     postfilter = Postfilter.load_from_checkpoint(
-        checkpoint_path, map_location="cpu", weights_only=False, **overrides)
+        checkpoint_path, map_location="cpu", weights_only=False, **overrides
+    )
     return FrozenTeacher(postfilter)
 
 
@@ -170,21 +203,34 @@ class ConditionalFlowMap(nn.Module):
         self.network = TwoStepUNet2D(base_channels, time_dim, in_channels=4)
 
     def evaluate_velocity(
-        self, x: torch.Tensor, s: torch.Tensor, t: torch.Tensor, condition: torch.Tensor,
+        self,
+        x: torch.Tensor,
+        s: torch.Tensor,
+        t: torch.Tensor,
+        condition: torch.Tensor,
     ) -> torch.Tensor:
         # x/condition/output: real [B,2,F,T]; s/t: [B]. Condition stays fixed.
         return self.network.evaluate_velocity(torch.cat((x, condition), dim=1), s, t)
 
     def forward(
-        self, x: torch.Tensor, s: torch.Tensor, t: torch.Tensor, condition: torch.Tensor,
+        self,
+        x: torch.Tensor,
+        s: torch.Tensor,
+        t: torch.Tensor,
+        condition: torch.Tensor,
     ) -> torch.Tensor:
         return self.network(torch.cat((x, condition), dim=1), s, t)
 
 
 def lmd_loss(
-    student: nn.Module, teacher: FrozenTeacher, state: torch.Tensor,
-    s: torch.Tensor, t: torch.Tensor, condition: torch.Tensor,
-    stopgrad_type: str = "convex", diag_weight: float = 0.0,
+    student: nn.Module,
+    teacher: FrozenTeacher,
+    state: torch.Tensor,
+    s: torch.Tensor,
+    t: torch.Tensor,
+    condition: torch.Tensor,
+    stopgrad_type: str = "convex",
+    diag_weight: float = 0.0,
 ) -> torch.Tensor:
     """LMD Eq. 26 (none) or Eq. 27 (convex), plus optional diagonal fitting.
 
@@ -195,18 +241,20 @@ def lmd_loss(
     s, t = s.detach(), t.detach()
     mapped, derivative = torch.func.jvp(
         lambda end: student(state, s, end, pack_complex(condition)),
-        (t,), (torch.ones_like(t),))
+        (t,),
+        (torch.ones_like(t),),
+    )
     if stopgrad_type == "convex":
         with torch.no_grad():
             target = teacher.velocity(mapped.detach(), condition, t)
     else:
         target = teacher.velocity(mapped, condition, t)
-    loss = (derivative-target).square().mean()
+    loss = (derivative - target).square().mean()
     if diag_weight:
         with torch.no_grad():
             diagonal_target = teacher.velocity(state, condition, s)
         diagonal = student.evaluate_velocity(state, s, s, pack_complex(condition))
-        loss = loss + diag_weight * (diagonal-diagonal_target).square().mean()
+        loss = loss + diag_weight * (diagonal - diagonal_target).square().mean()
     return loss
 
 
@@ -230,10 +278,15 @@ class JamendoWaveformBatch(WaveformBatch):
         super().__init__(dataset)
         self.matched_seed = matched_seed
 
-    def __getitem__(self, key: int | tuple[int, int]) -> tuple[torch.Tensor, torch.Tensor]:
+    def __getitem__(
+        self, key: int | tuple[int, int]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         audio, identity = self.dataset[key]
-        seed = identity if self.dataset.training else self.matched_seed(
-            "evaluation", identity, self.dataset.seed)
+        seed = (
+            identity
+            if self.dataset.training
+            else self.matched_seed("evaluation", identity, self.dataset.seed)
+        )
         # Mono waveform [1,L], and scalar int64 seed; collated as [B,1,L], [B].
         return audio, torch.tensor(seed, dtype=torch.long)
 
@@ -248,10 +301,18 @@ class EpochTrackSampler(DistributedSampler):
 
 class TeacherAudioDataModule(L.LightningDataModule):
     def __init__(
-        self, repo: str, manifest: str, dataset: str | None = None,
-        batch_size: int = 4, num_workers: int = 0, samples_per_epoch: int = 8192,
-        validation_per_domain: int = 32, seconds: float = 2.0, seed: int = 42,
-        validation_seconds: float | None = None, validation_batch_size: int | None = None,
+        self,
+        repo: str,
+        manifest: str,
+        dataset: str | None = None,
+        batch_size: int = 4,
+        num_workers: int = 0,
+        samples_per_epoch: int = 8192,
+        validation_per_domain: int = 32,
+        seconds: float = 2.0,
+        seed: int = 42,
+        validation_seconds: float | None = None,
+        validation_batch_size: int | None = None,
     ) -> None:
         super().__init__()
         self.save_hyperparameters()
@@ -260,36 +321,72 @@ class TeacherAudioDataModule(L.LightningDataModule):
         teacher_imports(self.hparams.repo)
         upstream_data = importlib.import_module("flow_bitrate.data")
         crops = importlib.import_module("flow_bitrate.train_postfilter")
-        rows = upstream_data.read_manifest(self.hparams.manifest, dataset=self.hparams.dataset)
+        rows = upstream_data.read_manifest(
+            self.hparams.manifest, dataset=self.hparams.dataset
+        )
         if self.hparams.dataset == "jamendo":
             validation_seconds = self.hparams.validation_seconds or 10.0
-            self.train_dataset = JamendoWaveformBatch(crops.JamendoCrops(
-                rows, "train", self.hparams.seed, seconds=self.hparams.seconds),
-                upstream_data.matched_seed)
-            self.val_dataset = JamendoWaveformBatch(crops.JamendoCrops(
-                rows, "val", self.hparams.seed, per_domain=self.hparams.validation_per_domain,
-                seconds=validation_seconds), upstream_data.matched_seed)
+            self.train_dataset = JamendoWaveformBatch(
+                crops.JamendoCrops(
+                    rows, "train", self.hparams.seed, seconds=self.hparams.seconds
+                ),
+                upstream_data.matched_seed,
+            )
+            self.val_dataset = JamendoWaveformBatch(
+                crops.JamendoCrops(
+                    rows,
+                    "val",
+                    self.hparams.seed,
+                    per_domain=self.hparams.validation_per_domain,
+                    seconds=validation_seconds,
+                ),
+                upstream_data.matched_seed,
+            )
         else:
             rank = self.trainer.global_rank if self.trainer is not None else 0
-            self.train_dataset = WaveformBatch(crops.AudioCrops(
-                rows, "train", samples=self.hparams.samples_per_epoch,
-                seed=self.hparams.seed + rank, seconds=self.hparams.seconds))
-            self.val_dataset = WaveformBatch(crops.AudioCrops(
-                rows, "val", per_domain=self.hparams.validation_per_domain,
-                seed=self.hparams.seed, seconds=self.hparams.validation_seconds or self.hparams.seconds))
+            self.train_dataset = WaveformBatch(
+                crops.AudioCrops(
+                    rows,
+                    "train",
+                    samples=self.hparams.samples_per_epoch,
+                    seed=self.hparams.seed + rank,
+                    seconds=self.hparams.seconds,
+                )
+            )
+            self.val_dataset = WaveformBatch(
+                crops.AudioCrops(
+                    rows,
+                    "val",
+                    per_domain=self.hparams.validation_per_domain,
+                    seed=self.hparams.seed,
+                    seconds=self.hparams.validation_seconds or self.hparams.seconds,
+                )
+            )
 
     def _jamendo_dataloader(self, training: bool) -> DataLoader:
         dataset = self.train_dataset if training else self.val_dataset
         rank = self.trainer.global_rank if self.trainer is not None else 0
         world_size = self.trainer.world_size if self.trainer is not None else 1
-        sampler = EpochTrackSampler(dataset, num_replicas=world_size, rank=rank,
-                                    shuffle=training, seed=self.hparams.seed)
-        batch_size = (self.hparams.batch_size if training else
-                      self.hparams.validation_batch_size or 1)
-        return DataLoader(dataset, batch_size=batch_size, sampler=sampler,
-                          num_workers=self.hparams.num_workers,
-                          pin_memory=torch.cuda.is_available(),
-                          persistent_workers=self.hparams.num_workers > 0)
+        sampler = EpochTrackSampler(
+            dataset,
+            num_replicas=world_size,
+            rank=rank,
+            shuffle=training,
+            seed=self.hparams.seed,
+        )
+        batch_size = (
+            self.hparams.batch_size
+            if training
+            else self.hparams.validation_batch_size or 1
+        )
+        return DataLoader(
+            dataset,
+            batch_size=batch_size,
+            sampler=sampler,
+            num_workers=self.hparams.num_workers,
+            pin_memory=torch.cuda.is_available(),
+            persistent_workers=self.hparams.num_workers > 0,
+        )
 
     def train_dataloader(self) -> DataLoader:
         if self.hparams.dataset == "jamendo":
@@ -309,22 +406,41 @@ class TeacherAudioDataModule(L.LightningDataModule):
 
 class TeacherDistillation(L.LightningModule):
     def __init__(
-        self, teacher_repo: str, teacher_checkpoint: str, teacher_model_dir: str | None = None,
-        model_size: str = "tiny", learning_rate: float = 2e-4, teacher_steps: int = 24,
-        teacher_solver: str = "midpoint", stopgrad_type: str = "convex", diag_weight: float = 0.0,
-        seed: int = 42, teacher: FrozenTeacher | None = None,
+        self,
+        teacher_repo: str,
+        teacher_checkpoint: str,
+        teacher_model_dir: str | None = None,
+        model_size: str = "tiny",
+        learning_rate: float = 2e-4,
+        teacher_steps: int = 24,
+        teacher_solver: str = "midpoint",
+        stopgrad_type: str = "convex",
+        diag_weight: float = 0.0,
+        seed: int = 42,
+        teacher: FrozenTeacher | None = None,
     ) -> None:
         super().__init__()
         teacher_repo = str(Path(teacher_repo).resolve())
         teacher_checkpoint = str(Path(teacher_checkpoint).resolve())
-        teacher_model_dir = str(Path(teacher_model_dir).resolve()) if teacher_model_dir is not None else None
+        teacher_model_dir = (
+            str(Path(teacher_model_dir).resolve())
+            if teacher_model_dir is not None
+            else None
+        )
         self.save_hyperparameters(ignore=["teacher"])
-        self.teacher = teacher if teacher is not None else load_teacher(
-            teacher_repo, teacher_checkpoint, teacher_model_dir)
+        self.teacher = (
+            teacher
+            if teacher is not None
+            else load_teacher(teacher_repo, teacher_checkpoint, teacher_model_dir)
+        )
         self.student = ConditionalFlowMap(model_size)
 
     def forward(
-        self, x: torch.Tensor, s: torch.Tensor, t: torch.Tensor, condition: torch.Tensor,
+        self,
+        x: torch.Tensor,
+        s: torch.Tensor,
+        t: torch.Tensor,
+        condition: torch.Tensor,
     ) -> torch.Tensor:
         return self.student(x, s, t, condition)
 
@@ -334,18 +450,32 @@ class TeacherDistillation(L.LightningModule):
         s, t = sample_s_t(len(audio), delta=1.0)
         s, t = s.to(audio), t.to(audio)
         # Jamendo batches carry stable per-track/epoch seeds from the upstream loader.
-        seeds = (batch[1].tolist() if len(batch) > 1 else
-                 torch.randint(0, 2**31-1, (len(audio),)).tolist())
+        seeds = (
+            batch[1].tolist()
+            if len(batch) > 1
+            else torch.randint(0, 2**31 - 1, (len(audio),)).tolist()
+        )
         state = self.teacher.states_at(
-            condition, s, seeds, self.hparams.teacher_steps, self.hparams.teacher_solver)
-        return lmd_loss(self.student, self.teacher, state, s, t, condition,
-                        self.hparams.stopgrad_type, self.hparams.diag_weight)
+            condition, s, seeds, self.hparams.teacher_steps, self.hparams.teacher_solver
+        )
+        return lmd_loss(
+            self.student,
+            self.teacher,
+            state,
+            s,
+            t,
+            condition,
+            self.hparams.stopgrad_type,
+            self.hparams.diag_weight,
+        )
 
     # Reuse logging, batch weighting, forward-AD-safe validation, and LR scheduling.
     training_step = TwoStepModel.training_step
     configure_optimizers = TwoStepModel.configure_optimizers
 
-    def validation_step(self, batch: tuple[torch.Tensor, ...], batch_idx: int) -> torch.Tensor:
+    def validation_step(
+        self, batch: tuple[torch.Tensor, ...], batch_idx: int
+    ) -> torch.Tensor:
         # Fixed validation times/noise without changing subsequent training RNG draws.
         audio = batch[0]
         devices = [audio.device.index] if audio.is_cuda else []
@@ -355,23 +485,38 @@ class TeacherDistillation(L.LightningModule):
 
     @torch.no_grad()
     def _student_state(
-        self, condition: torch.Tensor, native_state: torch.Tensor, K: int,
+        self,
+        condition: torch.Tensor,
+        native_state: torch.Tensor,
+        K: int,
     ) -> torch.Tensor:
         # condition: complex [B,1,F,T]; native_state/result: real [B,2,F,T].
         packed = pack_complex(condition)
-        return sample_flow(lambda x, s, t: self(x, s, t, packed),
-                           self.teacher.cartesian(native_state), K)
+        return sample_flow(
+            lambda x, s, t: self(x, s, t, packed),
+            self.teacher.cartesian(native_state),
+            K,
+        )
 
     @torch.no_grad()
     def _sample_condition(
-        self, condition: torch.Tensor, info: tuple, K: int, seed: int,
+        self,
+        condition: torch.Tensor,
+        info: tuple,
+        K: int,
+        seed: int,
     ) -> torch.Tensor:
-        native = self.teacher.initial_state(condition, [seed+i for i in range(len(condition))])
+        native = self.teacher.initial_state(
+            condition, [seed + i for i in range(len(condition))]
+        )
         return self.teacher.decode(self._student_state(condition, native, K), info)
 
     @torch.no_grad()
     def comparison_samples(
-        self, audio: torch.Tensor, seeds: list[int], K: int = 4,
+        self,
+        audio: torch.Tensor,
+        seeds: list[int],
+        K: int = 4,
         teacher_steps: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Paired student/teacher waveforms [B,1,L] from identical initial states."""
@@ -379,9 +524,12 @@ class TeacherDistillation(L.LightningModule):
         initial = self.teacher.initial_state(condition, seeds)
         student = self._student_state(condition, initial.clone(), K)
         teacher = self.teacher.integrate(
-            initial.clone(), condition, audio.new_ones(len(audio)),
+            initial.clone(),
+            condition,
+            audio.new_ones(len(audio)),
             teacher_steps if teacher_steps is not None else self.hparams.teacher_steps,
-            self.hparams.teacher_solver)
+            self.hparams.teacher_solver,
+        )
         return self.teacher.decode(student, info), self.teacher.decode(teacher, info)
 
     @torch.no_grad()
@@ -399,20 +547,30 @@ class TeacherDistillation(L.LightningModule):
     def on_save_checkpoint(self, checkpoint: dict) -> None:
         # Frozen NDAC/teacher weights are reloaded from the source checkpoint, not duplicated.
         checkpoint["state_dict"] = {
-            key: value for key, value in checkpoint["state_dict"].items()
-            if not key.startswith("teacher.")}
+            key: value
+            for key, value in checkpoint["state_dict"].items()
+            if not key.startswith("teacher.")
+        }
 
     def on_load_checkpoint(self, checkpoint: dict) -> None:
-        checkpoint["state_dict"].update({
-            f"teacher.{key}": value for key, value in self.teacher.state_dict().items()})
+        checkpoint["state_dict"].update(
+            {
+                f"teacher.{key}": value
+                for key, value in self.teacher.state_dict().items()
+            }
+        )
 
 
 class ValidationAudioLogger(L.Callback):
     """Log a capped, paired listening table during the first validation pass per epoch."""
 
     def __init__(
-        self, logger: WandbLogger, num_samples: int = 2, student_nfe: int = 4,
-        teacher_steps: int | None = None, sample_rate: int = 48_000,
+        self,
+        logger: WandbLogger,
+        num_samples: int = 2,
+        student_nfe: int = 4,
+        teacher_steps: int | None = None,
+        sample_rate: int = 48_000,
     ) -> None:
         self.logger = logger
         self.num_samples = num_samples
@@ -423,50 +581,105 @@ class ValidationAudioLogger(L.Callback):
         self._rows: list[list] = []
         self._remaining = 0
 
-    def on_validation_epoch_start(self, trainer: L.Trainer, pl_module: TeacherDistillation) -> None:
+    def on_validation_epoch_start(
+        self, trainer: L.Trainer, pl_module: TeacherDistillation
+    ) -> None:
         self._rows = []
         self._remaining = 0
-        if not trainer.is_global_zero or trainer.sanity_checking or self._epoch == trainer.current_epoch:
+        if (
+            not trainer.is_global_zero
+            or trainer.sanity_checking
+            or self._epoch == trainer.current_epoch
+        ):
             return
         self._epoch = trainer.current_epoch
         self._remaining = self.num_samples
 
     @torch.no_grad()
     def on_validation_batch_end(
-        self, trainer: L.Trainer, pl_module: TeacherDistillation, outputs: torch.Tensor,
-        batch: tuple[torch.Tensor, ...], batch_idx: int, dataloader_idx: int = 0,
+        self,
+        trainer: L.Trainer,
+        pl_module: TeacherDistillation,
+        outputs: torch.Tensor,
+        batch: tuple[torch.Tensor, ...],
+        batch_idx: int,
+        dataloader_idx: int = 0,
     ) -> None:
-        if not trainer.is_global_zero or trainer.sanity_checking or self._remaining <= 0:
+        if (
+            not trainer.is_global_zero
+            or trainer.sanity_checking
+            or self._remaining <= 0
+        ):
             return
         import wandb
 
         count = min(self._remaining, len(batch[0]))
         audio = batch[0][:count]  # [B,1,L]; preserve unnormalized teacher-domain audio.
-        seeds = (batch[1][:count].tolist() if len(batch) > 1 else
-                 [pl_module.hparams.seed+i for i in range(len(self._rows), len(self._rows)+count)])
+        seeds = (
+            batch[1][:count].tolist()
+            if len(batch) > 1
+            else [
+                pl_module.hparams.seed + i
+                for i in range(len(self._rows), len(self._rows) + count)
+            ]
+        )
         student, teacher = pl_module.comparison_samples(
-            audio, seeds, self.student_nfe, self.teacher_steps)
-        steps = self.teacher_steps if self.teacher_steps is not None else pl_module.hparams.teacher_steps
-        teacher_nfe = steps * (2 if pl_module.hparams.teacher_solver == "midpoint" else 1)
+            audio, seeds, self.student_nfe, self.teacher_steps
+        )
+        steps = (
+            self.teacher_steps
+            if self.teacher_steps is not None
+            else pl_module.hparams.teacher_steps
+        )
+        teacher_nfe = steps * (
+            2 if pl_module.hparams.teacher_solver == "midpoint" else 1
+        )
         for index in range(count):
             # Use a shared gain per pair: relative amplitudes remain comparable.
-            peak = torch.maximum(student[index].abs().amax(), teacher[index].abs().amax()).clamp_min(1)
-            student_audio = (student[index, 0]/peak).float().cpu().numpy()  # [L].
-            teacher_audio = (teacher[index, 0]/peak).float().cpu().numpy()  # [L].
-            self._rows.append([
-                trainer.current_epoch, len(self._rows), str(seeds[index]),
-                self.student_nfe, teacher_nfe,
-                wandb.Audio(student_audio, sample_rate=self.sample_rate, caption="Student postfilter"),
-                wandb.Audio(teacher_audio, sample_rate=self.sample_rate, caption="Frozen teacher postfilter"),
-            ])
+            peak = torch.maximum(
+                student[index].abs().amax(), teacher[index].abs().amax()
+            ).clamp_min(1)
+            student_audio = (student[index, 0] / peak).float().cpu().numpy()  # [L].
+            teacher_audio = (teacher[index, 0] / peak).float().cpu().numpy()  # [L].
+            self._rows.append(
+                [
+                    trainer.current_epoch,
+                    len(self._rows),
+                    str(seeds[index]),
+                    self.student_nfe,
+                    teacher_nfe,
+                    wandb.Audio(
+                        student_audio,
+                        sample_rate=self.sample_rate,
+                        caption="Student postfilter",
+                    ),
+                    wandb.Audio(
+                        teacher_audio,
+                        sample_rate=self.sample_rate,
+                        caption="Frozen teacher postfilter",
+                    ),
+                ]
+            )
         self._remaining -= count
 
-    def on_validation_epoch_end(self, trainer: L.Trainer, pl_module: TeacherDistillation) -> None:
+    def on_validation_epoch_end(
+        self, trainer: L.Trainer, pl_module: TeacherDistillation
+    ) -> None:
         if trainer.is_global_zero and self._rows:
             self.logger.log_table(
-                key="validation/audio", columns=["epoch", "sample", "seed", "student_nfe",
-                                                 "teacher_nfe", "student", "teacher"],
-                data=self._rows, step=trainer.global_step)
+                key="validation/audio",
+                columns=[
+                    "epoch",
+                    "sample",
+                    "seed",
+                    "student_nfe",
+                    "teacher_nfe",
+                    "student",
+                    "teacher",
+                ],
+                data=self._rows,
+                step=trainer.global_step,
+            )
         self._rows = []
         self._remaining = 0
 
@@ -475,27 +688,52 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--teacher-repo", type=str, required=True)
     parser.add_argument("--teacher-checkpoint", type=str, required=True)
-    parser.add_argument("--teacher-model-dir", help="Relocated NDAC/FlowDec asset directory")
-    parser.add_argument("--manifest", help="Override the teacher config's audio manifest")
-    parser.add_argument("--dataset", help="Optional manifest dataset filter (default: teacher config)")
+    parser.add_argument(
+        "--teacher-model-dir", help="Relocated NDAC/FlowDec asset directory"
+    )
+    parser.add_argument(
+        "--manifest", help="Override the teacher config's audio manifest"
+    )
+    parser.add_argument(
+        "--dataset", help="Optional manifest dataset filter (default: teacher config)"
+    )
     parser.add_argument("--model-size", choices=list(MODEL_SIZES), default="tiny")
-    parser.add_argument("--teacher-steps", type=int, default=24, help="Teacher ODE steps to sample x_s")
-    parser.add_argument("--teacher-solver", choices=["euler", "midpoint"], default="midpoint")
+    parser.add_argument(
+        "--teacher-steps", type=int, default=24, help="Teacher ODE steps to sample x_s"
+    )
+    parser.add_argument(
+        "--teacher-solver", choices=["euler", "midpoint"], default="midpoint"
+    )
     parser.add_argument("--stopgrad-type", choices=["none", "convex"], default="convex")
     parser.add_argument("--diag-weight", type=float, default=0.0)
     parser.add_argument("--learning-rate", type=float, default=2e-4)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--clip-seconds", type=float, default=2.0)
-    parser.add_argument("--samples-per-epoch", type=int, default=8192,
-                        help="Generic crops only; Jamendo uses one crop per track per epoch")
-    parser.add_argument("--validation-seconds", type=float,
-                        help="Validation crop duration (Jamendo: teacher config or 10 seconds)")
-    parser.add_argument("--validation-batch-size", type=int,
-                        help="Jamendo validation batch size (default: 1)")
+    parser.add_argument(
+        "--samples-per-epoch",
+        type=int,
+        default=8192,
+        help="Generic crops only; Jamendo uses one crop per track per epoch",
+    )
+    parser.add_argument(
+        "--validation-seconds",
+        type=float,
+        help="Validation crop duration (Jamendo: teacher config or 10 seconds)",
+    )
+    parser.add_argument(
+        "--validation-batch-size",
+        type=int,
+        help="Jamendo validation batch size (default: 1)",
+    )
     parser.add_argument("--validation-per-domain", type=int, default=32)
     parser.add_argument("--max-steps", type=int, default=2000)
-    parser.add_argument("--val-every", type=int, default=100, help="Validate every N training batches across epochs")
+    parser.add_argument(
+        "--val-every",
+        type=int,
+        default=100,
+        help="Validate every N training batches across epochs",
+    )
     parser.add_argument("--accelerator", default="auto")
     parser.add_argument("--devices", type=parse_devices, default="auto")
     parser.add_argument("--num-nodes", type=int, default=1)
@@ -504,27 +742,48 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--resume", type=str)
     parser.add_argument("--wandb-project", default="flow-map-distillation")
     parser.add_argument("--wandb-run-name")
-    parser.add_argument("--wandb-mode", choices=["online", "offline", "disabled"], default="online")
+    parser.add_argument(
+        "--wandb-mode", choices=["online", "offline", "disabled"], default="online"
+    )
     parser.add_argument("--validation-audio-samples", type=int, default=2)
     parser.add_argument("--validation-student-nfe", type=int, default=4)
-    parser.add_argument("--validation-teacher-steps", type=int,
-                        help="Teacher comparison steps (default: --teacher-steps)")
+    parser.add_argument(
+        "--validation-teacher-steps",
+        type=int,
+        help="Teacher comparison steps (default: --teacher-steps)",
+    )
     args = parser.parse_args(argv)
     L.seed_everything(args.seed, workers=True)
     module = TeacherDistillation(
-        args.teacher_repo, args.teacher_checkpoint, args.teacher_model_dir,
-        args.model_size, args.learning_rate, args.teacher_steps, args.teacher_solver,
-        args.stopgrad_type, args.diag_weight, args.seed)
+        args.teacher_repo,
+        args.teacher_checkpoint,
+        args.teacher_model_dir,
+        args.model_size,
+        args.learning_rate,
+        args.teacher_steps,
+        args.teacher_solver,
+        args.stopgrad_type,
+        args.diag_weight,
+        args.seed,
+    )
     config = module.teacher.postfilter.hparams.config
     dataset = args.dataset or config.get("dataset")
     validation_seconds = args.validation_seconds
     if validation_seconds is None and dataset == "jamendo":
         validation_seconds = config.get("evaluation_seconds", 10.0)
     data = TeacherAudioDataModule(
-        str(Path(args.teacher_repo).resolve()), args.manifest or config["manifest"],
-        dataset, args.batch_size, args.num_workers, args.samples_per_epoch,
-        args.validation_per_domain, args.clip_seconds, args.seed,
-        validation_seconds, args.validation_batch_size)
+        str(Path(args.teacher_repo).resolve()),
+        args.manifest or config["manifest"],
+        dataset,
+        args.batch_size,
+        args.num_workers,
+        args.samples_per_epoch,
+        args.validation_per_domain,
+        args.clip_seconds,
+        args.seed,
+        validation_seconds,
+        args.validation_batch_size,
+    )
     accelerator = args.accelerator
     if accelerator == "auto":
         accelerator = "gpu" if torch.cuda.is_available() else "cpu"
@@ -532,23 +791,50 @@ def main(argv: list[str] | None = None) -> None:
     if devices == "auto":
         devices = torch.cuda.device_count() if accelerator in {"gpu", "cuda"} else 1
     count = len(devices) if isinstance(devices, list) else devices
-    strategy = DDPStrategy(find_unused_parameters=False) if count*args.num_nodes > 1 else "auto"
+    strategy = (
+        DDPStrategy(find_unused_parameters=False)
+        if count * args.num_nodes > 1
+        else "auto"
+    )
     loggers = [CSVLogger(str(args.output_dir), name="logs")]
-    callbacks = [TrainingLossPlot("LMD"), EarlyStopping(
-        monitor="val_loss", mode="min", patience=100, check_on_train_epoch_end=False)]
+    callbacks = [
+        TrainingLossPlot("LMD"),
+        EarlyStopping(
+            monitor="val_loss", mode="min", patience=100, check_on_train_epoch_end=False
+        ),
+    ]
     if args.wandb_mode != "disabled":
-        wandb_logger = WandbLogger(project=args.wandb_project, name=args.wandb_run_name,
-                                   save_dir=str(args.output_dir), offline=args.wandb_mode == "offline")
+        wandb_logger = WandbLogger(
+            project=args.wandb_project,
+            name=args.wandb_run_name,
+            save_dir=str(args.output_dir),
+            offline=args.wandb_mode == "offline",
+        )
         loggers.append(wandb_logger)
-        callbacks.append(ValidationAudioLogger(
-            wandb_logger, args.validation_audio_samples, args.validation_student_nfe,
-            args.validation_teacher_steps))
+        callbacks.append(
+            ValidationAudioLogger(
+                wandb_logger,
+                args.validation_audio_samples,
+                args.validation_student_nfe,
+                args.validation_teacher_steps,
+            )
+        )
     trainer = L.Trainer(
-        accelerator=accelerator, devices=devices, num_nodes=args.num_nodes, strategy=strategy,
-        max_steps=args.max_steps, precision="32-true", inference_mode=False,
-        num_sanity_val_steps=0, gradient_clip_val=1.0, default_root_dir=args.output_dir,
-        check_val_every_n_epoch=None, val_check_interval=args.val_every,
-        logger=loggers, callbacks=callbacks)
+        accelerator=accelerator,
+        devices=devices,
+        num_nodes=args.num_nodes,
+        strategy=strategy,
+        max_steps=args.max_steps,
+        precision="32-true",
+        inference_mode=False,
+        num_sanity_val_steps=0,
+        gradient_clip_val=1.0,
+        default_root_dir=args.output_dir,
+        check_val_every_n_epoch=None,
+        val_check_interval=args.val_every,
+        logger=loggers,
+        callbacks=callbacks,
+    )
     trainer.fit(module, datamodule=data, ckpt_path=args.resume)
     trainer.save_checkpoint(args.output_dir / "distilled_flow.ckpt")
 
