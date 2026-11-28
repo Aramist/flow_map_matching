@@ -94,3 +94,95 @@ Use `--dataset commonvoice --data-dir /path/to/language` for an extracted Common
 CommonVoice uses a clip-disjoint 90/10 training/validation split with a dedicated generator seeded by `--seed`. The split is stable across repeated setup calls, global RNG changes, and distributed ranks. Separate underlying datasets retain random training crops and deterministic validation crops/noise. Sample rate and clip length must be positive integers. Reference-audio reconstruction uses the model's spectrogram transform, including when validation data is wrapped in `Subset`. Pandas is included in the project dependencies for CommonVoice metadata loading.
 
 Training now evaluates the selected self-distillation objective on validation batches and logs a batch-size-weighted epoch `val_loss`, synchronized across devices. Early stopping checks this validation metric after validation; `ReduceLROnPlateau` continues to monitor `train_loss`. Both steps share the same loss computation, including diagonal splitting and stop-gradient settings. Validation retains forward-mode AD for LSD/ESD derivatives while disabling reverse-mode gradient tracking. Existing patience values are preserved.
+
+## Frozen-teacher distillation prototype
+
+`distill_teacher.py` trains a conditional two-time flow map using Lagrangian Map Distillation (LMD; Appendix B.1 of [How to build a consistency model](https://arxiv.org/html/2505.18825v2)). It imports the existing U-net, size presets, training/validation hooks, LR scheduling, and loader methods from this framework. Teacher-related imports come from an existing checkout of `mariosgly/flow-bitrate`, branch `cylindrical-flow` (reference inspected at `ee80a95eb31d7dfdc8e0a3ed8e6363a03ea635b9`). No teacher code or weights are downloaded during training.
+
+Use Python 3.12 and a prepared teacher environment: install the teacher repository and run its setup for the pinned `external/FlowDec` source, NDAC assets, and any FlowDec/noise assets required by the checkpoint. This worktree uses Python 3.12 and permits NumPy 1.26/SciPy 1.12 to overlap the teacher's requirements. Install this framework's dependencies into that same environment with `uv pip install -r pyproject.toml`; keep the teacher's Torch/torchaudio versions paired. The local tests use Torch 2.7.1, NumPy 1.26.4, and SciPy 1.12.0.
+
+```sh
+python distill_teacher.py \
+  --teacher-repo /path/to/flow-bitrate \
+  --teacher-checkpoint /path/to/teacher/last.ckpt \
+  --teacher-model-dir /path/to/teacher/models \
+  --manifest /path/to/postfilter.csv \
+  --model-size small --stopgrad-type convex \
+  --teacher-steps 24 --teacher-solver midpoint \
+  --batch-size 4 --devices 2 --output-dir outputs/distillation
+```
+
+`--teacher-model-dir` relocates the checkpoint's codec/FlowDec asset directory; omit it if its saved paths are valid. `--manifest` defaults to the teacher checkpoint's config; it uses the upstream manifest format (`path,split,group`, plus optional dataset metadata), and upstream `read_manifest` enforces recording/group split separation. Generic audio crops use upstream `AudioCrops`; Jamendo uses upstream `JamendoCrops`. Both load 48-kHz audio without this project's per-clip variance normalization. Default crops are two seconds, as required by non-Jamendo teacher checkpoints. `--dataset` optionally overrides the manifest's dataset filter; otherwise the checkpoint's filter is used.
+
+The teacher is frozen and stays in evaluation mode even when the student trains. Geometry, backbone, prior noise, and EMA behavior come from the teacher checkpoint. Preprocessing, NDAC conditioning, complex STFT scaling/padding, and waveform inversion reuse `Postfilter`/`FlowCodec`. Both Cartesian and cylindrical teachers feed a Cartesian student: real/imaginary state and condition channels enter the existing U-net, and it predicts two real/imaginary velocity channels. Cylindrical radial/angular velocities are converted using `z_dot = exp(i*phase)*(r_dot + i*r*phase_dot)`. The Cartesian representation is singular at exactly zero magnitude; the prototype uses `angle(0)=0` there. Consequently, exact reproduction of a cylindrical solver's retained phase at zero magnitude requires further geometric treatment before making equivalence claims.
+
+Each batch draws `s <= t`, samples the teacher's conditional initial state, and integrates the frozen teacher to `s`. Midpoint rollouts preserve the upstream midpoint amplitude clamp and completed-step amplitude/phase projection. `--teacher-steps` is the number of integration steps, not NFE: midpoint uses twice as many teacher evaluations, followed by a teacher evaluation at the student's mapped state. Increase this setting to check convergence of teacher-state sampling.
+
+The LMD residual is `partial_t X_student(x_s,s,t;c) - b_teacher(X_student(x_s,s,t;c),t;c)`. `convex` detaches the teacher target at the mapped state (Eq. 27); `none` differentiates through the frozen teacher with respect to its input (Eq. 26), without updating teacher weights. `--diag-weight` optionally adds velocity matching on the diagonal; its default is zero. This mode does not use the self-distillation target or noisy interpolant derivative from `losses.py`.
+
+Training logs `train_loss`; `--val-every` defaults to 100 training batches across epoch boundaries. Validation fixes time/noise draws and logs `val_loss` without perturbing training RNG state. As in the existing framework, LR decay monitors training loss and early stopping monitors validation loss. Training supports Lightning DDP and `--resume`. `distilled_flow.ckpt` stores student weights and configuration; frozen teacher weights are omitted and reloaded from the original source checkpoint when restoring. Keep the original teacher and its codec assets available. These conditional checkpoints are separate from the unconditional checkpoints consumed by `infer_audio.py`.
+
+```python
+import torch
+from distill_teacher import TeacherDistillation
+
+model = TeacherDistillation.load_from_checkpoint("outputs/distillation/distilled_flow.ckpt")
+model = model.eval().cuda()
+# audio: [B,1,L] at 48 kHz. It is encoded by frozen NDAC to form the condition.
+with torch.no_grad():
+    restored_audio = model.sample(audio, K=4, seed=42)
+```
+
+`sample` uses exactly `K` student evaluations after codec conditioning and sampling the teacher's prior; it does not integrate the teacher backbone. For a waveform already decoded from the codec, use `model.enhance(coarse, K=4)` to skip re-encoding it through NDAC. Teacher-side crop/noise, geometry conversion, LMD gradients, freezing, validation, and student-only checkpoint handling are tested with lightweight teacher doubles. A real pretrained checkpoint and codec assets are still needed for end-to-end teacher validation and quality evaluation.
+
+## Jamendo teacher-distillation data
+
+Jamendo checkpoints (`config["dataset"] == "jamendo"`) automatically select the Jamendo loader. It can also be selected explicitly:
+
+```sh
+python distill_teacher.py \
+  --teacher-repo /path/to/flow-bitrate \
+  --teacher-checkpoint /path/to/jamendo/last.ckpt \
+  --teacher-model-dir /path/to/models \
+  --manifest /path/to/postfilter.csv --dataset jamendo \
+  --clip-seconds 2 --validation-seconds 10 --validation-batch-size 1 \
+  --batch-size 4 --devices 2 --output-dir outputs/jamendo-distillation
+```
+
+Use the teacher repository's audited CSV manifest, rather than MTG-Jamendo's raw metadata TSV. The relevant fields are `path,split,group,dataset,source_id,sample_rate,frames`, with optional `start_seconds`. Jamendo rows have `dataset=jamendo`, `split=train|val|test`, an artist-based `group`, and a stable track `source_id`. The upstream `read_manifest` resolves relative audio paths against the CSV directory and preserves its group-disjoint splits.
+
+The upstream `JamendoCrops` supplies one random crop per training track per epoch. The sampler passes `(track_index, epoch)` to workers, so crops change reproducibly across epochs even with persistent workers. `--samples-per-epoch` applies only to generic datasets. Validation uses fixed excerpts, filters tracks shorter than the requested excerpt, and honors `--validation-per-domain`. Its duration defaults to the teacher config's `evaluation_seconds` (or 10 seconds); its batch size defaults to 1 to accommodate longer excerpts. `--validation-seconds` and `--validation-batch-size` override those defaults.
+
+Batches contain raw mono audio `[B,1,L]` plus per-track noise seeds `[B]`. Training seeds come from the upstream crop loader; validation seeds are derived from `source_id` and the run seed. These seeds are passed into teacher rollout sampling. The pipeline retains the teacher's codec preprocessing and 48-kHz waveform scale.
+
+Distributed sampling shards track indices and transports epoch keys to every worker. It uses standard PyTorch `DistributedSampler` padding: when a track count is not divisible by the world size, a few tracks are repeated instead of the upstream trainer's empty-slot/masked-loss scheme. No negative-index/empty audio slots enter the distillation loss.
+
+The optional integration tests exercise the actual upstream manifest/crop definitions on generated WAV fixtures, without loading codec weights:
+
+```sh
+FLOW_BITRATE_REPO=/path/to/flow-bitrate python -m unittest discover -s tests
+```
+
+## Validation audio comparisons in W&B
+
+Teacher distillation now enables W&B logging alongside the local CSV logs. During the first validation pass of each training epoch, global rank zero logs up to two paired listening examples to the `validation/audio` table. Subsequent validation passes in the same epoch and sanity checks do not regenerate media. Epochs with no validation pass do not log audio.
+
+```sh
+python distill_teacher.py \
+  --teacher-repo /path/to/flow-bitrate --teacher-checkpoint /path/to/teacher.ckpt \
+  --manifest /path/to/postfilter.csv --dataset jamendo \
+  --wandb-project flow-map-distillation --wandb-run-name jamendo-student \
+  --validation-audio-samples 2 --validation-student-nfe 4
+```
+
+Authenticate W&B in the training environment for online logging. `--wandb-mode offline` writes a local offline run; `--wandb-mode disabled` keeps only CSV logging. Set `--validation-audio-samples 0` to disable audio while keeping W&B metrics.
+
+Student and teacher outputs use one codec preprocessing pass and exactly the same sampled initial state per clip. The table includes epoch, sample index, noise seed, both evaluation budgets, and student/teacher audio players at 48 kHz. A shared peak gain is applied to each pair for playback, preserving their relative amplitude. Student inference defaults to four evaluations. The teacher uses `--teacher-steps` and `--teacher-solver`; override the comparison step count with `--validation-teacher-steps`. A midpoint step counts as two teacher evaluations. Audio generation is additional validation work and is capped by the configured sample count.
+
+Audio callback tests use local media only. To additionally exercise the real W&B offline service, run:
+
+```sh
+RUN_WANDB_OFFLINE_TEST=1 python -m unittest discover -s tests -p test_validation_audio.py
+```
+
+The regular suite skips that service test; sample matching, media generation, epoch limits, and rank-zero behavior remain covered without starting a W&B run. Table logging uses Lightning's [WandbLogger media API](https://lightning.ai/docs/pytorch/stable/extensions/generated/lightning.pytorch.loggers.WandbLogger.html).

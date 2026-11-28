@@ -126,20 +126,22 @@ class TwoStepUNet2D(nn.Module):
     Separate sinusoidal embeddings are concatenated in (s, t) order and injected
     through scale/shift projections in every encoder, bottleneck, and decoder block.
     Padding supports arbitrary positive frequency/frame counts; both axes are resampled.
+    The first two input channels are the state; optional extra channels condition velocity.
     """
 
-    def __init__(self, base_channels=16, time_dim=64):
+    def __init__(self, base_channels: int = 16, time_dim: int = 64, in_channels: int = 2):
         super().__init__()
         if base_channels < 1 or time_dim < 4 or time_dim % 2:
             raise ValueError("Invalid channel count or time embedding dimension")
         self.time_dim = time_dim
+        self.in_channels = in_channels
         self.time_mlp = nn.Sequential(
             nn.Linear(2 * time_dim, 2 * time_dim),
             nn.SiLU(),
             nn.Linear(2 * time_dim, time_dim),
         )
         channels = [base_channels * m for m in (1, 2, 4, 8)]
-        self.input_proj = nn.Conv2d(2, channels[0], 3, padding=1)
+        self.input_proj = nn.Conv2d(in_channels, channels[0], 3, padding=1)
         self.encoder = nn.ModuleList(
             [AudioResBlock(c, c, time_dim) for c in channels[:-1]]
         )
@@ -169,9 +171,9 @@ class TwoStepUNet2D(nn.Module):
         self, x: torch.Tensor, s: torch.Tensor, t: torch.Tensor
     ) -> torch.Tensor:
         """Evaluate v directly: x/output [B, 2, F, T], s/t [B], without the skip connection."""
-        if x.ndim != 4 or x.shape[1] != 2 or min(x.shape[-2:]) < 1:
+        if x.ndim != 4 or x.shape[1] != self.in_channels or min(x.shape[-2:]) < 1:
             raise ValueError(
-                "Expected real/imag spectrograms [batch, 2, frequency, frames]"
+                f"Expected spectrograms [batch, {self.in_channels}, frequency, frames]"
             )
         if s.shape != (x.shape[0],) or t.shape != s.shape:
             raise ValueError("s and t must each have shape [batch]")
@@ -201,7 +203,7 @@ class TwoStepUNet2D(nn.Module):
     def forward(
         self, x: torch.Tensor, s: torch.Tensor, t: torch.Tensor
     ) -> torch.Tensor:
-        return x + (t - s)[:, None, None, None] * self.evaluate_velocity(x, s, t)
+        return x[:, :2] + (t - s)[:, None, None, None] * self.evaluate_velocity(x, s, t)
 
 
 class TwoStepModel(L.LightningModule):
