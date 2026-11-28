@@ -1,0 +1,1 @@
+rsync -av --exclude ".venv/" --exclude "data/" --exclude "lightning_logs/" ./ flatiron:flow_map_matching/
