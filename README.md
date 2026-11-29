@@ -99,6 +99,20 @@ Training now evaluates the selected self-distillation objective on validation ba
 
 `distill_teacher.py` trains a conditional two-time flow map using Lagrangian Map Distillation (LMD; Appendix B.1 of [How to build a consistency model](https://arxiv.org/html/2505.18825v2)). It imports the existing U-net, size presets, training/validation hooks, LR scheduling, and loader methods from this framework. Teacher-related imports come from an existing checkout of `mariosgly/flow-bitrate`, branch `cylindrical-flow` (reference inspected at `ee80a95eb31d7dfdc8e0a3ed8e6363a03ea635b9`). No teacher code or weights are downloaded during training.
 
+Teacher inputs may be full Lightning checkpoints or EMA-only exports with `state_dict` and `model_kwargs` (such as `cyfm-disk-loss-small-ema.pt`). For an EMA export, also supply `--teacher-config /path/to/teacher-hparams.json`: a JSON object containing the original Postfilter constructor arguments `config`, `geometry`, `seed`, and, if recorded, `provenance`. These are the original checkpoint's `hyper_parameters`, not just its nested `config`. They preserve the codec, codebook count, dataset, and noise calibration settings absent from the export. Network width and time embedding size come from the export; its EMA weights are used directly in evaluation mode. `--teacher-model-dir` still relocates codec assets. A filename alone does not establish the missing preprocessing or prior configuration.
+
+For the agreed assumption that `cyfm-disk-loss-small-ema.pt` was trained with upstream `jamendo_matched.slurm small-disk-loss`, use `--teacher-preset small-disk-loss` instead of `--teacher-config`. This reads the upstream `configs/jamendo.json` and applies the cylindrical CyFM, disk phase loss, original FlowDec noise, and seed-zero recipe. The exported EMA weights are installed directly as the frozen evaluation network. Codec assets and the manifest still need local paths:
+
+```sh
+python distill_teacher.py \
+  --teacher-repo /path/to/flow-bitrate \
+  --teacher-checkpoint cyfm-disk-loss-small-ema.pt \
+  --teacher-preset small-disk-loss \
+  --teacher-model-dir /path/to/models \
+  --manifest /path/to/postfilter.csv \
+  --smoke --wandb-mode disabled
+```
+
 Use Python 3.12 and a prepared teacher environment: install the teacher repository and run its setup for the pinned `external/FlowDec` source, NDAC assets, and any FlowDec/noise assets required by the checkpoint. This worktree uses Python 3.12 and permits NumPy 1.26/SciPy 1.12 to overlap the teacher's requirements. Install this framework's dependencies into that same environment with `uv pip install -r pyproject.toml`; keep the teacher's Torch/torchaudio versions paired. The local tests use Torch 2.7.1, NumPy 1.26.4, and SciPy 1.12.0.
 
 ```sh
@@ -151,6 +165,10 @@ python distill_teacher.py \
 
 Use the teacher repository's audited CSV manifest, rather than MTG-Jamendo's raw metadata TSV. The relevant fields are `path,split,group,dataset,source_id,sample_rate,frames`, with optional `start_seconds`. Jamendo rows have `dataset=jamendo`, `split=train|val|test`, an artist-based `group`, and a stable track `source_id`. The upstream `read_manifest` resolves relative audio paths against the CSV directory and preserves its group-disjoint splits.
 
+Append `--smoke` to a distillation command for a short end-to-end check: three optimizer updates, up to two validation batches, and a saved student checkpoint reload. It checks finite, nonzero student gradients, frozen teacher gradients, changed student weights, and finite validation loss. The selected model size, batch size, clip duration, teacher rollout settings, and devices are preserved, so the check exercises the intended training configuration on CPU or GPU. Smoke runs start from fresh student weights (`--resume` is unsupported).
+
+Smoke outputs go under `<output-dir>/smoke/`, including `distilled_flow.ckpt` and a `smoke_success.json` report after all checks pass. The command prints `SMOKE PASSED` on success. Add `--wandb-mode disabled` for a local check without W&B; otherwise the configured validation audio logging also runs. Manifest-wide file existence checks are skipped in smoke mode; sampled audio files are still read normally.
+
 The upstream `JamendoCrops` supplies one random crop per training track per epoch. The sampler passes `(track_index, epoch)` to workers, so crops change reproducibly across epochs even with persistent workers. `--samples-per-epoch` applies only to generic datasets. Validation uses fixed excerpts, filters tracks shorter than the requested excerpt, and honors `--validation-per-domain`. Its duration defaults to the teacher config's `evaluation_seconds` (or 10 seconds); its batch size defaults to 1 to accommodate longer excerpts. `--validation-seconds` and `--validation-batch-size` override those defaults.
 
 Batches contain raw mono audio `[B,1,L]` plus per-track noise seeds `[B]`. Training seeds come from the upstream crop loader; validation seeds are derived from `source_id` and the run seed. These seeds are passed into teacher rollout sampling. The pipeline retains the teacher's codec preprocessing and 48-kHz waveform scale.
@@ -164,6 +182,18 @@ FLOW_BITRATE_REPO=/path/to/flow-bitrate python -m unittest discover -s tests
 ```
 
 ## Validation audio comparisons in W&B
+
+For the cluster's Apptainer setup, [slurm/distill_teachers.slurm](slurm/distill_teachers.slurm) submits independent small- and large-teacher runs as a two-element job array. Each requests four GPUs, 64 CPUs, 192 GB RAM, and 48 hours. Export `CUDA_IMAGE` on the host, then submit:
+
+```sh
+sbatch slurm/distill_teachers.slurm
+# To use only four GPUs at a time across both runs:
+sbatch --array=0-1%1 slurm/distill_teachers.slurm
+```
+
+The script activates `flow-bitrate` through `/ext3/env.sh` inside the read-only `~/scratch/l2md_project.ext3` overlay. Update that activation line if the overlay uses a different initialization file. Deploy the current project code into the overlay before submission. Defaults match the interactive command: batch size four per GPU, tiny student, 24 midpoint teacher steps, and W&B project `l2md`. `STUDENT_MODEL_SIZE` changes the student size for both jobs. `DISTILL_OVERLAY`, `DISTILL_CONDA_ENV`, `TEACHER_REPO`, `TEACHER_MODEL_DIR`, `TEACHER_CHECKPOINT_ROOT`, `DISTILL_MANIFEST`, and `DISTILL_OUTPUT_ROOT` override the corresponding paths/environment.
+
+Runs save under `/scratch/at4219/distillation/<teacher-size>-<array-job-id>/`. They stop at 25,000 updates or a 47-hour-30-minute training budget, leaving time within the allocation for final saving. `checkpoints/last.ckpt` is refreshed every 1,000 training steps; successful completion also saves `distilled_flow.ckpt`. Additional script arguments are forwarded to the training CLI, for example `--resume /path/to/checkpoints/last.ckpt`. Array elements use identical student settings but different frozen teachers; they do not train one student against both teachers.
 
 Teacher distillation now enables W&B logging alongside the local CSV logs. During the first validation pass of each training epoch, global rank zero logs up to two paired listening examples to the `validation/audio` table. Subsequent validation passes in the same epoch and sanity checks do not regenerate media. Epochs with no validation pass do not log audio.
 

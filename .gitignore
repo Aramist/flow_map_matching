@@ -16,3 +16,5 @@ data/
 # Standalone audio training outputs
 outputs/audio/
 outputs/inference/
+# Data
+*.zip

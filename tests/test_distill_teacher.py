@@ -1,6 +1,7 @@
 """Prototype tests independent of codec assets or external teacher dependencies."""
 from pathlib import Path
 from importlib import import_module
+import json
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -149,6 +150,50 @@ class DistillationTests(unittest.TestCase):
         torch.testing.assert_close(result,initial+1)
         self.assertEqual(model.student.calls,3)
         self.assertEqual(teacher.postfilter.calls,0)
+
+    def test_exported_ema_teacher_requires_metadata_and_loads_network(self) -> None:
+        class ExportTeacher(ToyPostfilter):
+            def __init__(self, config: dict, geometry: str, seed: int = 0) -> None:
+                super().__init__(polar=geometry == 'cylindrical')
+                self.network = nn.Linear(2, 2)
+                self.config = config
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint = Path(directory) / 'ema.pt'
+            metadata = Path(directory) / 'teacher.json'
+            network = nn.Linear(2, 2)
+            torch.save({'state_dict': network.state_dict(), 'model_kwargs': {
+                'base_channels': 64, 'time_embedding_dim': 256,
+                'in_channels': 6, 'out_channels': 2}}, checkpoint)
+            metadata.write_text(json.dumps({'config': {'ema': True},
+                                            'geometry': 'cylindrical', 'seed': 42}))
+            with patch('distill_teacher.importlib.import_module',
+                       return_value=SimpleNamespace(Postfilter=ExportTeacher)):
+                with self.assertRaisesRegex(ValueError, '--teacher-config'):
+                    load_teacher(directory, str(checkpoint))
+                teacher = load_teacher(directory, str(checkpoint), directory, str(metadata))
+            self.assertTrue(teacher.postfilter.polar_state)
+            self.assertFalse(teacher.postfilter.config['ema'])
+            self.assertEqual(teacher.postfilter.config['width'], 64)
+            self.assertEqual(teacher.postfilter.config['checkpoints'], str(Path(directory).resolve()))
+            self.assertFalse(teacher.training)
+            for name, value in network.state_dict().items():
+                torch.testing.assert_close(value, teacher.postfilter.network.state_dict()[name])
+            self.assertTrue(all(not p.requires_grad for p in teacher.parameters()))
+            configs = Path(directory) / 'configs'
+            configs.mkdir()
+            (configs / 'jamendo.json').write_text(json.dumps({
+                'dataset': 'jamendo', 'codebooks': 6, 'checkpoints': '/old/assets'}))
+            with patch('distill_teacher.importlib.import_module',
+                       return_value=SimpleNamespace(Postfilter=ExportTeacher)):
+                preset_teacher = load_teacher(directory, str(checkpoint), directory,
+                                              teacher_preset='small-disk-loss')
+            self.assertTrue(preset_teacher.postfilter.polar_state)
+            self.assertEqual(preset_teacher.postfilter.config['phase_loss'], 'disk')
+            self.assertEqual(preset_teacher.postfilter.config['start_noise'], 'original')
+            self.assertEqual(preset_teacher.postfilter.config['codebooks'], 6)
+            self.assertEqual(preset_teacher.postfilter.config['dataset'], 'jamendo')
+            for name, value in network.state_dict().items():
+                torch.testing.assert_close(value, preset_teacher.postfilter.network.state_dict()[name])
 
     def test_upstream_loader_and_audio_crop_imports(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

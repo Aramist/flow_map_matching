@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import json
 import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import lightning as L
 import torch
-from lightning.pytorch.callbacks import EarlyStopping
+from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
 from lightning.pytorch.loggers import CSVLogger, WandbLogger
 from lightning.pytorch.strategies import DDPStrategy
 from torch import nn
@@ -176,18 +177,66 @@ class FrozenTeacher(nn.Module):
 
 
 def load_teacher(
-    repo: str, checkpoint_path: str, model_dir: str | None = None
+    repo: str,
+    checkpoint_path: str,
+    model_dir: str | None = None,
+    teacher_config: str | None = None,
+    teacher_preset: str | None = None,
 ) -> FrozenTeacher:
     teacher_imports(repo)
     Postfilter = importlib.import_module("flow_bitrate.postfilter").Postfilter
+    saved = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    exported = "model_kwargs" in saved and "hyper_parameters" not in saved
+    if exported:
+        if teacher_preset in {"small-disk-loss", "large-disk-loss"}:
+            config = json.loads((Path(repo) / "configs/jamendo.json").read_text())
+            config.update(
+                backbone="cyfm",
+                architecture="unet",
+                width=64,
+                time_embedding_dim=256,
+                phase_loss="disk",
+                start_noise="original",
+                ema=True,
+                optimizer_recipe="flowdec",
+                max_updates=20_000,
+                batch_size=4,
+                accumulate=8,
+            )
+            parameters = dict(config=config, geometry="cylindrical", seed=0)
+            if teacher_preset == "large-disk-loss":
+                config.update(width=160, time_embedding_dim=910)
+        elif teacher_config is not None:
+            parameters = json.loads(Path(teacher_config).read_text())
+        else:
+            raise ValueError(
+                "This is an exported EMA U-net, not a Lightning checkpoint. "
+                "Supply --teacher-config with the original teacher hyperparameters "
+                "(config, geometry, seed, and provenance) as JSON, select "
+                "--teacher-preset small-disk-loss, or use the full .ckpt."
+            )
+    else:
+        parameters = dict(saved["hyper_parameters"])
     overrides = {}
     if model_dir is not None:
         # Trusted project checkpoints may contain their original cluster asset paths.
-        saved = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-        config = dict(saved["hyper_parameters"]["config"])
-        del saved
+        config = dict(parameters["config"])
         config["checkpoints"] = str(Path(model_dir).resolve())
+        parameters["config"] = config
         overrides["config"] = config
+    if exported:
+        architecture = saved["model_kwargs"]
+        parameters["config"] = dict(
+            parameters["config"],
+            ema=False,
+            width=architecture["base_channels"],
+            time_embedding_dim=architecture["time_embedding_dim"],
+        )
+        postfilter = Postfilter(**parameters)
+        # Export state_dict contains only EMA network tensors, not codec weights.
+        postfilter.network.load_state_dict(saved["state_dict"], strict=True)
+        return FrozenTeacher(postfilter)
+    del saved
     postfilter = Postfilter.load_from_checkpoint(
         checkpoint_path, map_location="cpu", weights_only=False, **overrides
     )
@@ -313,6 +362,7 @@ class TeacherAudioDataModule(L.LightningDataModule):
         seed: int = 42,
         validation_seconds: float | None = None,
         validation_batch_size: int | None = None,
+        smoke: bool = False,
     ) -> None:
         super().__init__()
         self.save_hyperparameters()
@@ -322,7 +372,9 @@ class TeacherAudioDataModule(L.LightningDataModule):
         upstream_data = importlib.import_module("flow_bitrate.data")
         crops = importlib.import_module("flow_bitrate.train_postfilter")
         rows = upstream_data.read_manifest(
-            self.hparams.manifest, dataset=self.hparams.dataset
+            self.hparams.manifest,
+            dataset=self.hparams.dataset,
+            **({"check_files": False} if self.hparams.smoke else {}),
         )
         if self.hparams.dataset == "jamendo":
             validation_seconds = self.hparams.validation_seconds or 10.0
@@ -418,10 +470,13 @@ class TeacherDistillation(L.LightningModule):
         diag_weight: float = 0.0,
         seed: int = 42,
         teacher: FrozenTeacher | None = None,
+        teacher_config: str | None = None,
+        teacher_preset: str | None = None,
     ) -> None:
         super().__init__()
         teacher_repo = str(Path(teacher_repo).resolve())
         teacher_checkpoint = str(Path(teacher_checkpoint).resolve())
+        teacher_config = str(Path(teacher_config).resolve()) if teacher_config else None
         teacher_model_dir = (
             str(Path(teacher_model_dir).resolve())
             if teacher_model_dir is not None
@@ -431,7 +486,13 @@ class TeacherDistillation(L.LightningModule):
         self.teacher = (
             teacher
             if teacher is not None
-            else load_teacher(teacher_repo, teacher_checkpoint, teacher_model_dir)
+            else load_teacher(
+                teacher_repo,
+                teacher_checkpoint,
+                teacher_model_dir,
+                teacher_config=teacher_config,
+                teacher_preset=teacher_preset,
+            )
         )
         self.student = ConditionalFlowMap(model_size)
 
@@ -561,6 +622,101 @@ class TeacherDistillation(L.LightningModule):
         )
 
 
+class SmokeCheck(L.Callback):
+    """Check actual gradients, optimizer updates, and validation during a short fit."""
+
+    def __init__(self, steps: int = 3) -> None:
+        self.steps = steps
+        self.gradient_steps = 0
+        self.validations = 0
+
+    def on_train_start(self, trainer: L.Trainer, model: TeacherDistillation) -> None:
+        self.initial_weight = next(model.student.parameters()).detach().clone()
+        print(f"Smoke rank={trainer.global_rank}, device={model.device}", flush=True)
+
+    def on_before_optimizer_step(
+        self,
+        trainer: L.Trainer,
+        model: TeacherDistillation,
+        optimizer: torch.optim.Optimizer,
+    ) -> None:
+        gradients = [p.grad for p in model.student.parameters() if p.grad is not None]
+        if not gradients or not all(torch.isfinite(g).all() for g in gradients):
+            raise RuntimeError("Smoke check: missing or nonfinite student gradients")
+        norm = (
+            torch.stack([g.detach().float().square().sum() for g in gradients])
+            .sum()
+            .sqrt()
+        )
+        if not torch.isfinite(norm) or norm <= 0:
+            raise RuntimeError("Smoke check: nonfinite or zero student gradient norm")
+        if any(p.grad is not None for p in model.teacher.parameters()):
+            raise RuntimeError("Smoke check: frozen teacher received gradients")
+        model.log(
+            "smoke/gradient_norm", norm, on_step=True, on_epoch=False, sync_dist=True
+        )
+        self.gradient_steps += 1
+
+    def on_validation_epoch_end(
+        self, trainer: L.Trainer, model: TeacherDistillation
+    ) -> None:
+        if not trainer.sanity_checking:
+            self.validations += 1
+
+    def on_train_end(self, trainer: L.Trainer, model: TeacherDistillation) -> None:
+        loss = trainer.callback_metrics.get("val_loss")
+        if (
+            trainer.global_step != self.steps
+            or self.gradient_steps != self.steps
+            or self.validations < 1
+            or loss is None
+            or not torch.isfinite(loss)
+        ):
+            raise RuntimeError(
+                "Smoke check: expected three updates and finite validation loss"
+            )
+        if torch.equal(self.initial_weight, next(model.student.parameters()).detach()):
+            raise RuntimeError("Smoke check: student weights did not update")
+
+
+def finish_smoke(
+    trainer: L.Trainer,
+    model: TeacherDistillation,
+    check: SmokeCheck,
+    checkpoint: Path,
+) -> None:
+    """Reload the saved student, and mark success only after the complete check."""
+    trainer.strategy.barrier()
+    if not trainer.is_global_zero:
+        return
+    saved = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    restored = ConditionalFlowMap(model.hparams.model_size)
+    restored.load_state_dict(
+        {
+            key.removeprefix("student."): value
+            for key, value in saved["state_dict"].items()
+            if key.startswith("student.")
+        }
+    )
+    for name, value in model.student.state_dict().items():
+        if not torch.equal(value.cpu(), restored.state_dict()[name]):
+            raise RuntimeError(f"Smoke check: checkpoint mismatch in {name}")
+    report = dict(
+        passed=True,
+        world_size=trainer.world_size,
+        optimizer_steps_per_rank=check.gradient_steps,
+        validation_cycles=check.validations,
+        validation_loss=float(trainer.callback_metrics["val_loss"]),
+        checkpoint_reloaded=str(checkpoint.resolve()),
+    )
+    marker = checkpoint.parent / "smoke_success.json"
+    marker.write_text(json.dumps(report, indent=2) + "\n")
+    for logger in trainer.loggers:
+        logger.log_metrics({"smoke/passed": 1}, step=trainer.global_step)
+        logger.save()
+    print(f"SMOKE PASSED: {marker}", flush=True)
+
+
 class ValidationAudioLogger(L.Callback):
     """Log a capped, paired listening table during the first validation pass per epoch."""
 
@@ -688,6 +844,16 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--teacher-repo", type=str, required=True)
     parser.add_argument("--teacher-checkpoint", type=str, required=True)
+    teacher_settings = parser.add_mutually_exclusive_group()
+    teacher_settings.add_argument(
+        "--teacher-config",
+        help="Original Postfilter hyperparameters JSON for EMA-only exports",
+    )
+    teacher_settings.add_argument(
+        "--teacher-preset",
+        choices=["small-disk-loss", "large-disk-loss"],
+        help="Assumed upstream training recipe for EMA-only exports",
+    )
     parser.add_argument(
         "--teacher-model-dir", help="Relocated NDAC/FlowDec asset directory"
     )
@@ -729,6 +895,15 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--validation-per-domain", type=int, default=32)
     parser.add_argument("--max-steps", type=int, default=2000)
     parser.add_argument(
+        "--max-time", help="Graceful training time budget as DD:HH:MM:SS"
+    )
+    parser.add_argument(
+        "--checkpoint-every",
+        type=int,
+        default=1000,
+        help="Save a resumable last checkpoint every N training steps",
+    )
+    parser.add_argument(
         "--val-every",
         type=int,
         default=100,
@@ -752,7 +927,20 @@ def main(argv: list[str] | None = None) -> None:
         type=int,
         help="Teacher comparison steps (default: --teacher-steps)",
     )
+    parser.add_argument(
+        "--smoke",
+        action="store_true",
+        help="Three optimizer updates, small validation, and checkpoint reload check",
+    )
     args = parser.parse_args(argv)
+    if args.smoke:
+        if args.resume is not None:
+            parser.error("Start --smoke from fresh weights; omit --resume")
+        args.max_steps = args.val_every = 3
+        args.samples_per_epoch = 3 * args.batch_size
+        args.validation_per_domain = min(args.validation_per_domain, 2)
+        args.validation_audio_samples = min(args.validation_audio_samples, 2)
+        args.output_dir = args.output_dir / "smoke"
     L.seed_everything(args.seed, workers=True)
     module = TeacherDistillation(
         args.teacher_repo,
@@ -765,6 +953,8 @@ def main(argv: list[str] | None = None) -> None:
         args.stopgrad_type,
         args.diag_weight,
         args.seed,
+        teacher_config=args.teacher_config,
+        teacher_preset=args.teacher_preset,
     )
     config = module.teacher.postfilter.hparams.config
     dataset = args.dataset or config.get("dataset")
@@ -783,6 +973,7 @@ def main(argv: list[str] | None = None) -> None:
         args.seed,
         validation_seconds,
         args.validation_batch_size,
+        smoke=args.smoke,
     )
     accelerator = args.accelerator
     if accelerator == "auto":
@@ -799,10 +990,20 @@ def main(argv: list[str] | None = None) -> None:
     loggers = [CSVLogger(str(args.output_dir), name="logs")]
     callbacks = [
         TrainingLossPlot("LMD"),
+        ModelCheckpoint(
+            dirpath=args.output_dir / "checkpoints",
+            save_last=True,
+            save_top_k=1,
+            every_n_train_steps=args.checkpoint_every,
+            save_on_train_epoch_end=False,
+        ),
         EarlyStopping(
             monitor="val_loss", mode="min", patience=100, check_on_train_epoch_end=False
         ),
     ]
+    smoke_check = SmokeCheck() if args.smoke else None
+    if smoke_check is not None:
+        callbacks.append(smoke_check)
     if args.wandb_mode != "disabled":
         wandb_logger = WandbLogger(
             project=args.wandb_project,
@@ -825,6 +1026,7 @@ def main(argv: list[str] | None = None) -> None:
         num_nodes=args.num_nodes,
         strategy=strategy,
         max_steps=args.max_steps,
+        max_time=args.max_time,
         precision="32-true",
         inference_mode=False,
         num_sanity_val_steps=0,
@@ -832,11 +1034,16 @@ def main(argv: list[str] | None = None) -> None:
         default_root_dir=args.output_dir,
         check_val_every_n_epoch=None,
         val_check_interval=args.val_every,
+        limit_val_batches=2 if args.smoke else 1.0,
+        log_every_n_steps=1 if args.smoke else 50,
         logger=loggers,
         callbacks=callbacks,
     )
     trainer.fit(module, datamodule=data, ckpt_path=args.resume)
-    trainer.save_checkpoint(args.output_dir / "distilled_flow.ckpt")
+    checkpoint = args.output_dir / "distilled_flow.ckpt"
+    trainer.save_checkpoint(checkpoint)
+    if smoke_check is not None:
+        finish_smoke(trainer, module, smoke_check, checkpoint)
 
 
 if __name__ == "__main__":
