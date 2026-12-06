@@ -16,7 +16,7 @@ from pathlib import Path
 
 import lightning as L
 import torch
-from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
+from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint, Timer
 from lightning.pytorch.loggers import CSVLogger, WandbLogger
 from lightning.pytorch.strategies import DDPStrategy
 from torch import nn
@@ -622,6 +622,14 @@ class TeacherDistillation(L.LightningModule):
         )
 
 
+class AllocationTimer(Timer):
+    """Give each resumed allocation a fresh wall-clock budget."""
+
+    def load_state_dict(self, state_dict: dict) -> None:
+        # Lightning's default Timer accumulates time across resumed fits.
+        super().load_state_dict({})
+
+
 class SmokeCheck(L.Callback):
     """Check actual gradients, optimizer updates, and validation during a short fit."""
 
@@ -895,7 +903,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--validation-per-domain", type=int, default=32)
     parser.add_argument("--max-steps", type=int, default=2000)
     parser.add_argument(
-        "--max-time", help="Graceful training time budget as DD:HH:MM:SS"
+        "--max-time", help="Per-launch graceful training time budget as DD:HH:MM:SS"
     )
     parser.add_argument(
         "--checkpoint-every",
@@ -1002,6 +1010,8 @@ def main(argv: list[str] | None = None) -> None:
         ),
     ]
     smoke_check = SmokeCheck() if args.smoke else None
+    if args.max_time is not None:
+        callbacks.append(AllocationTimer(duration=args.max_time))
     if smoke_check is not None:
         callbacks.append(smoke_check)
     if args.wandb_mode != "disabled":
@@ -1026,7 +1036,6 @@ def main(argv: list[str] | None = None) -> None:
         num_nodes=args.num_nodes,
         strategy=strategy,
         max_steps=args.max_steps,
-        max_time=args.max_time,
         precision="32-true",
         inference_mode=False,
         num_sanity_val_steps=0,

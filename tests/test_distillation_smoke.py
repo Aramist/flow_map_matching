@@ -10,11 +10,17 @@ from unittest.mock import Mock, patch
 import torch
 from torch import nn
 
-from distill_teacher import FrozenTeacher, SmokeCheck, main
+from distill_teacher import AllocationTimer, FrozenTeacher, SmokeCheck, main
 from test_distill_teacher import ToyPostfilter, ToyCrops
 
 
 class SmokeTests(unittest.TestCase):
+    def test_allocation_timer_resets_elapsed_time_on_resume(self) -> None:
+        timer = AllocationTimer(duration="00:23:30:00")
+        timer.load_state_dict({"time_elapsed": {"train": 23.5 * 3600}})
+        self.assertEqual(timer.time_elapsed("train"), 0)
+        self.assertEqual(timer.time_remaining("train"), 23.5 * 3600)
+
     @classmethod
     def setUpClass(cls) -> None:
         torch.set_num_threads(1)

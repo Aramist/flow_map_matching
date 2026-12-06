@@ -181,19 +181,40 @@ The optional integration tests exercise the actual upstream manifest/crop defini
 FLOW_BITRATE_REPO=/path/to/flow-bitrate python -m unittest discover -s tests
 ```
 
+## Export 10-second Jamendo comparisons
+
+`evaluate_distillation.py` writes fixed 10-second original excerpts and paired teacher/student reconstructions, plus `reconstructions.csv` with exactly `id,original_wav,teacher_wav,student_wav`. IDs are manifest `source_id` values; paths are absolute. Original paths refer to the saved excerpt rather than the full source track. Files are mono 48-kHz float WAVs without peak normalization.
+
+```sh
+python evaluate_distillation.py \
+  --checkpoint /path/to/distilled_flow.ckpt \
+  --manifest /scratch/mg8253/shared/codecs/postfilter.csv \
+  --split test --K 4 --teacher-steps 24 --teacher-solver midpoint \
+  --batch-size 1 --num-workers 4 \
+  --output-dir /scratch/at4219/evaluation/small-teacher
+```
+
+The teacher and codec are reconstructed from the student's saved settings. Relocate assets with `--teacher-repo`, `--teacher-checkpoint`, and `--teacher-model-dir` if necessary; `--teacher-config` and `--teacher-preset` overrides are also available. Run separately for each trained student. Teacher solver/steps default to the checkpoint settings; `K` defaults to 4. Both reconstructions share one condition and identical initial noise. Midpoint costs two teacher evaluations per step.
+
+Choose `--split train|val|test|all` (default `test`). Every eligible track is evaluated without a per-domain cap. Upstream crop selection uses `start_seconds` if present, otherwise a centered excerpt. Tracks with less than ten seconds available are excluded. Training-split evaluation also uses fixed excerpts. Seeds depend on track ID and `--seed`; changing batch size does not change assigned seeds. `evaluation.json` records sampling settings and the track count. Numeric filenames keep arbitrary IDs out of filesystem paths. Rerun the same command and output directory to resume: complete original/teacher/student WAV triplets are reused, and missing or malformed excerpts are regenerated. Only unfinished examples are sent through the models, even within mixed batches. Files are written through temporary paths, and the CSV is rebuilt atomically from all completed triplets, so it can recover even if the previous job died before writing its CSV. Keep the same manifest and ordering because filenames use dataset indices; batch size and worker count may change. Sampling settings are recorded before inference and checked on subsequent runs; use a separate output directory when changing models, seeds, splits, or evaluation budgets. Existing completed excerpts still pass through the audio loader during the resume scan.
+
 ## Validation audio comparisons in W&B
 
-For the cluster's Apptainer setup, [slurm/distill_teachers.slurm](slurm/distill_teachers.slurm) submits independent small- and large-teacher runs as a two-element job array. Each requests four GPUs, 64 CPUs, 192 GB RAM, and 48 hours. Export `CUDA_IMAGE` on the host, then submit:
+For the cluster's Apptainer setup, [slurm/distill_teachers.slurm](slurm/distill_teachers.slurm) submits independent small- and large-teacher runs as a two-element job array. Each requests one GPU, 16 CPUs, 48 GB RAM, and 24 hours. The array runs one teacher at a time by default, using only one GPU across both runs. Export `CUDA_IMAGE` on the host, then submit or resubmit with the same command:
 
 ```sh
 sbatch slurm/distill_teachers.slurm
-# To use only four GPUs at a time across both runs:
-sbatch --array=0-1%1 slurm/distill_teachers.slurm
+# Resume only one teacher (0 = small, 1 = large):
+sbatch --array=0 slurm/distill_teachers.slurm
 ```
 
-The script activates `flow-bitrate` through `/ext3/env.sh` inside the read-only `~/scratch/l2md_project.ext3` overlay. Update that activation line if the overlay uses a different initialization file. Deploy the current project code into the overlay before submission. Defaults match the interactive command: batch size four per GPU, tiny student, 24 midpoint teacher steps, and W&B project `l2md`. `STUDENT_MODEL_SIZE` changes the student size for both jobs. `DISTILL_OVERLAY`, `DISTILL_CONDA_ENV`, `TEACHER_REPO`, `TEACHER_MODEL_DIR`, `TEACHER_CHECKPOINT_ROOT`, `DISTILL_MANIFEST`, and `DISTILL_OUTPUT_ROOT` override the corresponding paths/environment.
+The script activates `flow-bitrate` through `~/.bashrc` inside the read-only `~/scratch/l2md_project.ext3` overlay. Deploy the current project code into the overlay before submission. Defaults are batch size four, medium student, 24 midpoint teacher steps, and W&B project `l2md`. `STUDENT_MODEL_SIZE` changes the student size for both jobs. `DISTILL_OVERLAY`, `DISTILL_CONDA_ENV`, `TEACHER_REPO`, `TEACHER_MODEL_DIR`, `TEACHER_CHECKPOINT_ROOT`, `DISTILL_MANIFEST`, and `DISTILL_OUTPUT_ROOT` override the corresponding paths/environment.
 
-Runs save under `/scratch/at4219/distillation/<teacher-size>-<array-job-id>/`. They stop at 25,000 updates or a 47-hour-30-minute training budget, leaving time within the allocation for final saving. `checkpoints/last.ckpt` is refreshed every 1,000 training steps; successful completion also saves `distilled_flow.ckpt`. Additional script arguments are forwarded to the training CLI, for example `--resume /path/to/checkpoints/last.ckpt`. Array elements use identical student settings but different frozen teachers; they do not train one student against both teachers.
+Runs save under stable directories `/scratch/at4219/distillation/<teacher-size>-<student-size>/`. Each submission automatically resumes whichever is newer: `checkpoints/last.ckpt` or `distilled_flow.ckpt`. A per-run lock prevents concurrent submissions from writing the same directory. Keep the same output root and student size when resubmitting. To start a separate experiment, choose a different `DISTILL_OUTPUT_ROOT`. To adopt an older job's output, move its directory to the corresponding stable path before submitting.
+
+Each allocation stops at 25,000 total updates or a fresh 23-hour-30-minute training budget, leaving time for final saving before the 24-hour limit. Resumption restores weights, optimizer, scheduler, and training progress; it does not add another 25,000 updates to the target. The allocation timer intentionally resets on resume. `checkpoints/last.ckpt` is refreshed every 1,000 training steps; graceful completion also saves `distilled_flow.ckpt`. An abrupt termination can lose work since the last periodic checkpoint. Lightning may restart data iteration within an interrupted epoch; resumption does not promise exact crop-order replay. Completed runs already at the step target do not train further unless `--max-steps` is increased.
+
+Additional script arguments are forwarded to the training CLI. Each allocation creates a new W&B logging session with a job-specific name. Array elements use identical student settings but different frozen teachers; they do not train one student against both teachers.
 
 Teacher distillation now enables W&B logging alongside the local CSV logs. During the first validation pass of each training epoch, global rank zero logs up to two paired listening examples to the `validation/audio` table. Subsequent validation passes in the same epoch and sanity checks do not regenerate media. Epochs with no validation pass do not log audio.
 
